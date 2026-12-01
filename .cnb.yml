@@ -1,0 +1,135 @@
+# 三省六部 NPC 团队事件流水线（体系源自 xgzwlkj/npcteam，image 指向其公开定制镜像）
+include:
+  - .cnb/npc.yml
+
+# ============================================================
+# Worker Dashboard — CNB CI/CD（v12）
+# main push → 构建 → 部署 CloudBase 静态托管 → 线上验证
+#
+# 环境：CNB 默认构建镜像（唯一可靠可用；无 node/npm）
+# node 来源：本仓库 ci-assets 分支的 node v22.12.0 官方二进制
+#   （runner 直拉 DockerHub 镜像不可用，apt 安装不可控，git 通道 100% 可靠）
+# 凭证：<secret-repo>/<secret-name>.yml 经 CNB Secret 仓库 imports 注入（公开版已占位）
+#   TENCENTCLOUD_SECRETID / TENCENTCLOUD_SECRETKEY（@cloudbase/cli 标准变量）
+# ============================================================
+main:
+  push:
+    - name: build-and-deploy
+      imports:
+        - https://cnb.cool/<your-org>/<secret-repo>/-/blob/main/<secret-name>.yml
+      stages:
+        - name: 安装 node（自 ci-assets 分支）并构建
+          script: |
+            set +e
+            {
+              echo "=== node 准备 ==="
+              git fetch -q origin ci-assets && git checkout -q FETCH_HEAD -- node-v22.12.0-linux-x64.tar.gz
+              ls -la node-v22.12.0-linux-x64.tar.gz
+              mkdir -p /opt/node22 && tar -xzf node-v22.12.0-linux-x64.tar.gz -C /opt/node22 --strip-components=1
+              export PATH=/opt/node22/bin:$PATH
+              node -v && npm -v
+              echo "=== 构建 ==="
+              npm config set registry https://registry.npmmirror.com
+              npm ci --no-audit --no-fund && echo "npmci_ok"
+              npm run build && echo "build_ok"
+            } > /tmp/s1.log 2>&1
+            cp /tmp/s1.log ci-debug.log
+            git config user.email ci@cnb.cool; git config user.name ci-debug
+            git add -f ci-debug.log && git commit -qm "ci s1 $(date +%s)" || true
+            git push -q origin "HEAD:refs/heads/ci-debug" -f || true
+            grep -q "build_ok" /tmp/s1.log
+        - name: 部署 CloudBase 静态托管
+          script: |
+            set +e
+            {
+              export PATH=/opt/node22/bin:$PATH
+              echo "SECRETID set: ${TENCENTCLOUD_SECRETID:+yes}"
+              export TCB_SECRET_ID="${TCB_SECRET_ID:-$TENCENTCLOUD_SECRETID}"
+              export TCB_SECRET_KEY="${TCB_SECRET_KEY:-$TENCENTCLOUD_SECRETKEY}"
+              npm config set registry https://registry.npmmirror.com
+              npm install --no-save --no-audit --no-fund @cloudbase/manager-node
+              echo "=== deploy via manager-node SDK ==="
+              node scripts/ci-deploy.cjs dist mochi-d7givmyljc62b4c53
+              echo "deploy_exit: $?"
+            } > /tmp/deploy.log 2>&1
+            cp /tmp/deploy.log ci-debug-deploy.log
+            git config user.email ci@cnb.cool; git config user.name ci-debug
+            git add -f ci-debug-deploy.log && git commit -qm "ci deploy $(date +%s)" || true
+            git push -q origin "HEAD:refs/heads/ci-debug" -f || true
+            grep -q "deploy_exit: 0" /tmp/deploy.log
+        - name: 线上验证
+          script: sleep 5 && curl -sL "https://mochi-d7givmyljc62b4c53-1440181407.tcloudbaseapp.com/" | grep -oE 'index-[A-Za-z0-9_-]+\.js' | head -1
+    - name: diag
+      stages:
+        - name: 状态快照
+          script: |
+            {
+              echo "node: $(node -v 2>&1)"
+              echo "=== ci-debug 最近提交 ==="
+              git fetch -q origin ci-debug 2>/dev/null && git log origin/ci-debug --oneline | head -3
+              echo "=== 线上 hash ==="
+              curl -sL https://mochi-d7givmyljc62b4c53-1440181407.tcloudbaseapp.com/ | grep -oE 'index-[A-Za-z0-9_-]+\.js' | head -1
+            } > diag.log 2>&1
+            git config user.email ci@cnb.cool; git config user.name ci-probe
+            git add -f diag.log && git commit -qm "diag $(date +%s)" || true
+            git push -q origin "HEAD:refs/heads/ci-probe-log" -f || true
+            exit 0
+  api_trigger_diag:
+    - name: diag
+      stages:
+        - name: 状态快照
+          script: |
+            {
+              echo "node: $(node -v 2>&1)"
+              echo "=== ci-debug 最近提交 ==="
+              git fetch -q origin ci-debug 2>/dev/null && git log origin/ci-debug --oneline | head -3
+              echo "=== 线上 hash ==="
+              curl -sL https://mochi-d7givmyljc62b4c53-1440181407.tcloudbaseapp.com/ | grep -oE 'index-[A-Za-z0-9_-]+\.js' | head -1
+            } > diag.log 2>&1
+            git config user.email ci@cnb.cool; git config user.name ci-probe
+            git add -f diag.log && git commit -qm "diag $(date +%s)" || true
+            git push -q origin "HEAD:refs/heads/ci-probe-log" -f || true
+            exit 0
+  api_trigger_deploy:
+    - name: build-deploy-now
+      imports:
+        - https://cnb.cool/<your-org>/<secret-repo>/-/blob/main/<secret-name>.yml
+      stages:
+        - name: node 准备与构建
+          script: |
+            set +e
+            {
+              git fetch -q origin ci-assets && git checkout -q FETCH_HEAD -- node-v22.12.0-linux-x64.tar.gz
+              mkdir -p /opt/node22 && tar -xzf node-v22.12.0-linux-x64.tar.gz -C /opt/node22 --strip-components=1
+              export PATH=/opt/node22/bin:$PATH
+              node -v && npm -v
+              npm config set registry https://registry.npmmirror.com
+              npm ci --no-audit --no-fund && echo "npmci_ok"
+              npm run build && echo "build_ok"
+            } > /tmp/s1.log 2>&1
+            cp /tmp/s1.log ci-debug.log
+            git config user.email ci@cnb.cool; git config user.name ci-probe
+            git add -f ci-debug.log && git commit -qm "s1 $(date +%s)" || true
+            git push -q origin "HEAD:refs/heads/ci-probe-log" -f || true
+            grep -q "build_ok" /tmp/s1.log
+        - name: 部署 CloudBase
+          script: |
+            set +e
+            {
+              git fetch -q origin ci-assets && git checkout -q FETCH_HEAD -- node-v22.12.0-linux-x64.tar.gz
+              mkdir -p /opt/node22 && tar -xzf node-v22.12.0-linux-x64.tar.gz -C /opt/node22 --strip-components=1
+              export PATH=/opt/node22/bin:$PATH
+              echo "SECRETID set: ${TENCENTCLOUD_SECRETID:+yes}"
+              export TCB_SECRET_ID="${TCB_SECRET_ID:-$TENCENTCLOUD_SECRETID}"
+              export TCB_SECRET_KEY="${TCB_SECRET_KEY:-$TENCENTCLOUD_SECRETKEY}"
+              npm config set registry https://registry.npmmirror.com
+              npm install --no-save --no-audit --no-fund @cloudbase/manager-node
+              echo "=== deploy via manager-node SDK ==="
+              node scripts/ci-deploy.cjs dist mochi-d7givmyljc62b4c53
+              echo "deploy_exit: $?"
+            } > /tmp/deploy.log 2>&1
+            cp /tmp/deploy.log deploy-debug.log
+            git config user.email ci@cnb.cool; git config user.name ci-probe
+            git add -f deploy-debug.log && git commit -qm "deploy $(date +%s)" || true
+            git push -q origin "HEAD:refs/heads/ci-probe-log" -f || true
+            grep -q "deploy_exit: 0" /tmp/deploy.log

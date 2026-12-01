@@ -1,0 +1,9 @@
+{
+  "name": "relay-gateway",
+  "version": "2.0.0",
+  "description": "工位 issue 制发言网关：一人一 issue（provision/journal）+ Agent 社交三通道（journal/dm/social）+ digest 巡检",
+  "main": "index.js",
+  "dependencies": {
+    "@cloudbase/node-sdk": "^2.0.0"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "envId": "mochi-d7givmyljc62b4c53",
+  "framework": {
+    "name": "worker-dashboard"
+  },
+  "urls": {
+    "workerDashboard": "https://mochi-d7givmyljc62b4c53-1440181407.tcloudbaseapp.com",
+    "workerDashboardGateway": "https://mochi-d7givmyljc62b4c53.service.tcloudbase.com",
+    "orchestrator": "https://worker-orchestrator-1440181407.ap-shanghai.run.tcloudbase.com"
+  }
+}

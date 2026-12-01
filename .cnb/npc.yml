@@ -1,0 +1,296 @@
+# NPC 事件流水线 —— 各角色被 @ 时跑什么
+#
+# 平台机制（官方，docs.cnb.cool）：
+#   1. 顶层 key 写「角色名」→ 只对 .cnb/settings.yml 中同名角色生效；`$` 为所有角色的默认
+#   2. 角色名 key 必须与 npc.roles[].name 严格一致（区分大小写、字符精确匹配），
+#      且不带 @ 前缀、不带括号
+#   3. 角色名下的同名事件覆盖 `$` 下的同名事件；未定义的事件保留系统默认
+#   4. 评论触发（issue.comment@npc / pull_request.comment@npc）时 npc:go 的
+#      role / systemPrompt / userPrompt 一律被忽略，人设只来自 settings.yml
+#      → 因此这里不写任何 prompt，人设统一在 settings.yml 维护
+#   5. 锚点只在**本文件内**定义与引用：include 不支持跨文件 YAML 锚点
+#      （见 grammar.md include 注意事项）
+#   6. 运行环境：NPC 会话跑在**上游 npcteam 公开定制镜像**上
+#      docker.cnb.cool/xgzwlkj/npcteam:npc-latest（公开仓库 xgzwlkj/npcteam 的 Docker
+#      制品，pull_count 500+，任何人可匿名拉取；docker/Dockerfile 为北京时区+简体中文+
+#      预装 cnb-cli/skills/团队技能/规范文档，构建流水线 .cnb/docker-image.yml，Issue #258）。
+#      ★ 此处为**硬编码**的生产者仓库 slug，不用 ${CNB_DOCKER_REGISTRY}/${CNB_REPO_SLUG_LOWERCASE}
+#        等平台变量：该变量在 **NPC 事件所触发的仓库** 上下文求值 —— 本仓
+#        （cnbmm/worker-dashboard）是 npcteam 体系的旁路公开仓库且未自建 npc 镜像，
+#        逐字复用上游 .cnb/npc.yml 时变量会解析成 cnbmm/worker-dashboard（该仓无此镜像），
+#        → Prepare 阶段 docker pull 失败、整条流水线必死。上游写法假设 NPC 模板与应用同仓
+#        （xgzwlkj/npcteam），本仓不满足该假设，故写死绝对路径。
+#      ★ 为何不能写 cnbno/npcteam:npc-latest：该仓库当前不可访问（私有/已迁移/不存在，曾误写
+#        的组织名），且与本仓不同根组织，平台策略「公开仓库仅能拉取公开制品」下必然 401
+#        unauthorized（2026-09-11 事故根因）。
+#      ★ 镜像引用写错是「静默致命」：错误 slug 在 Prepare 阶段表现为
+#        `unauthorized: requested access to the resource is denied`（不是 not found），
+#        极易误判为「制品库权限不足」。写错的两种典型形态：
+#          ① 用变量 → 解析成本仓 slug（本仓无镜像）；
+#          ② 写错组织名（曾误写 cnbno/npcteam，该仓库不存在）。
+#        自检：`curl -s "https://docker.cnb.cool/service/token?service=cnb-registry&
+#        scope=repository:xgzwlkj/npcteam:pull"` 必须返回 token（非 UNAUTHORIZED）。
+#      结论：跨仓使用 npcteam 体系时，运行环境一律引用 xgzwlkj/npcteam 公开镜像。
+#   7. 长任务加固（T-005 / Issue #30）：npc:go 增加 options.contextWindow / maxTokens
+#      （防上下文截断），stage 增加 timeout。平台 timeout.md/grammar.md：Job 的 timeout
+#      默认 2h；显式声明后最大 12h（无输出超时默认 10min，声明 timeout 后随之）。
+#      三省六部长会话（多轮评审/巡检）易超 2h 默认，故统一显式声明 6h（≤12h 合法，对齐 Tangy）。
+#      contextWindow/maxTokens 非 prompt 参数，评论触发时仍然生效
+#      （平台仅忽略 role/systemPrompt/userPrompt）。
+#
+# 本文件被 .cnb.yml 通过 include 引入。
+
+# ---- 通用执行模板：docker 镜像 + 内置任务 npc:go ----
+# model：全团队统一接入 hy4-preview（官方 npc:go options.model，docs.cnb.cool/zh/build/
+#   internal-steps.md#npc-go-parameters-model：模型 ID，不指定时用平台默认，**所有事件下均生效**
+#   ——评论触发不被忽略（被忽略的只有 role / systemPrompt / userPrompt）。
+#   官方实例参考 npc/codebuddy 的 .cnb.yml：`model: ${CNB_NPC_NAME}` + 按角色名分支
+#   设 thinkingLevel；本仓角色名是职务名（太子/六部…）不是模型 ID，故**硬编码模型 ID**，
+#   不套用 ${CNB_NPC_NAME} 写法（套用会把「太子」当模型 ID 传给平台）。
+# thinkingLevel：官方可选 off/minimal/low/medium/high/xhigh/max，取 max 落实「最高思考强度」。
+#   注意与 settings.yml 的 npc.roles[].enableThinking 区分：后者是开关（boolean），
+#   前者是推理深度档位（String），二者是不同参数，不冲突也不互相替代。
+# contextWindow/maxTokens：长任务角色（六部/三省）需更大上下文处理窗口；
+#   取值范围 contextWindow 128k~1m、maxTokens 48k~1m。
+# timeout：单任务超时兜底。平台 Job 默认 2h；显式声明 timeout 最大 12h，此处统一 6h 防长会话被截断。
+.npc: &npc
+  - docker:
+      image: docker.cnb.cool/xgzwlkj/npcteam:npc-latest
+    stages:
+      - name: npc go
+        type: npc:go
+        timeout: 6h
+        options:
+          model: hy4-preview
+          thinkingLevel: max
+          contextWindow: 1m
+          maxTokens: 1m
+
+# ================= 决策层 · 三省 + 太子 =================
+太子:
+  issue.comment@npc: *npc
+  pull_request.comment@npc: *npc
+
+中书省:
+  issue.comment@npc: *npc
+  pull_request.comment@npc: *npc
+
+门下省:
+  issue.comment@npc: *npc
+  pull_request.comment@npc: *npc
+
+尚书省:
+  issue.comment@npc: *npc
+  pull_request.comment@npc: *npc
+
+# ================= 执行层 · 六部 =================
+吏部:
+  issue.comment@npc: *npc
+  pull_request.comment@npc: *npc
+
+户部:
+  issue.comment@npc: *npc
+  pull_request.comment@npc: *npc
+
+礼部:
+  issue.comment@npc: *npc
+  pull_request.comment@npc: *npc
+
+兵部:
+  issue.comment@npc: *npc
+  pull_request.comment@npc: *npc
+
+刑部:
+  issue.comment@npc: *npc
+  pull_request.comment@npc: *npc
+
+工部:
+  issue.comment@npc: *npc
+  pull_request.comment@npc: *npc
+
+# ================= 外协 · 学习智库 =================
+# 太史令双事件齐全（Issue #333 第 5 轮 / i.o/x PR #54 同源缺陷）：
+#   此前只配 issue.comment@npc → 在 PR 评论区 @太史令 不触发 pull_request.comment@npc，
+#   只能走 $ 默认段；补齐后与其余 12 角色一致，PR 上可直接点名太史令做经验沉淀/摄取。
+太史令:
+  issue.comment@npc: *npc
+  pull_request.comment@npc: *npc
+
+# ================= 监督 + 兼容 =================
+监正:
+  issue.comment@npc: *npc
+  pull_request.comment@npc: *npc
+
+CodeBuddy:
+  issue.comment@npc: *npc
+  pull_request.comment@npc: *npc
+
+# ================= 管理分身 · mochi（集群管理员/副总裁） =================
+# 册立理由：把 mochi 的调度权/架构权/管理权铸成 CNB 上的 NPC 分身，
+#   评论区即接口、work_mode:true 即「替我上班」（Issue #18 诏令·提案）。
+# 角色名须与 .cnb/settings.yml 的 npc.roles[].name 逐字一致（check-config.sh 守护）。
+# 双事件齐全：issue 与 PR 评论区均可直接点名 mochi（与其余角色一致，防 Issue #333 型漏配）。
+mochi:
+  issue.comment@npc: *npc
+  pull_request.comment@npc: *npc
+
+# ================= 默认与安全网 =================
+$:
+  # 兜底：未单独配置的角色（含后续新增）走此模板
+  issue.comment@npc: *npc
+  pull_request.comment@npc: *npc
+
+  # 安全网：任意 PR 打开即自动触发刑部初审，启动「刑部 → 门下省」质量门链
+  # 说明：非评论触发，故 role / systemPrompt / userPrompt 生效（不被忽略）
+  # 同步加固：刑部初审同样给足上下文窗口与超时兜底
+  pull_request:
+    - name: A级镜像完整性冒烟
+      docker:
+        image: docker.cnb.cool/xgzwlkj/npcteam:npc-latest
+      stages:
+        - name: 逐项断言
+          script: |
+            # A 级镜像完整性冒烟：在定制镜像容器内逐项验证运行环境就绪
+            # （date 北京时区 / locale 简体中文 / cnb+jq+curl+git 可执行 /
+            #   /opt/npcteam 规范文档 / skills list 含 npcteam + project-relay）
+            # 任一断言失败即非零退出，阻断后续刑部审查与合入。
+            set -u
+            fail=0
+            # 1. 时区：date 输出含 CST（北京时区，UTC+8）
+            now=$(date)
+            if echo "$now" | grep -qE 'CST|\+0800'; then
+              echo "OK: 北京时区生效（$now）"
+            else
+              echo "FAIL: 时区非北京（date: $now）"; fail=1
+            fi
+            # 2. locale 含简体中文（zh_CN）
+            # Debian 下 locale -a 列名编码后缀为小写（zh_CN.utf8），
+            # 故用 -i 忽略大小写匹配，兼容 zh_CN.utf8 与 zh_CN.UTF-8
+            if locale -a 2>/dev/null | grep -qi 'zh_CN'; then
+              echo "OK: locale zh_CN 可用（$(locale -a 2>/dev/null | grep -i 'zh_CN' | tr '\n' ' ')）"
+            else
+              echo "FAIL: locale 缺 zh_CN"; fail=1
+            fi
+            # 3. 核心工具可执行
+            for t in cnb jq curl git; do
+              if command -v "$t" >/dev/null 2>&1; then
+                echo "OK: $t 可执行（$(command -v "$t")）"
+              else
+                echo "FAIL: 命令 $t 不存在"; fail=1
+              fi
+            done
+            # 4. 团队规范文档预装
+            for p in /opt/npcteam/AGENTS.md /opt/npcteam/CASEBOOK.md /opt/npcteam/docs; do
+              if [ -e "$p" ]; then
+                echo "OK: $p 存在"
+              else
+                echo "FAIL: 路径 $p 缺失"; fail=1
+              fi
+            done
+            # 5. skills list 能列出预装技能
+            if command -v skills >/dev/null 2>&1; then
+              out=$(skills list 2>/dev/null || true)
+              echo "$out" | grep -q 'npcteam' || { echo "FAIL: skills list 未含 npcteam"; fail=1; }
+              echo "$out" | grep -q 'project-relay' || { echo "FAIL: skills list 未含 project-relay"; fail=1; }
+              if [ "$fail" -eq 0 ]; then echo "OK: skills list 含 npcteam / project-relay"; fi
+            else
+              echo "FAIL: skills 命令不存在"; fail=1
+            fi
+            if [ "$fail" -ne 0 ]; then
+              echo "==== A级镜像完整性冒烟：不通过（见上方 FAIL）===="
+              exit 1
+            fi
+            echo "==== A级镜像完整性冒烟：全部通过（时区/locale/工具/规范文档/skills）===="
+    - docker:
+        image: docker.cnb.cool/xgzwlkj/npcteam:npc-latest
+      # 失败重试 1 次：刑部审查是长会话 LLM 任务，单次 LLM 请求被后端 terminated
+      # 属瞬态故障（PR #10 pipeline-2 事故：刑部跑 3h42m/55 轮后末轮 LLM 请求
+      # terminated → 整个 stage error、PR 恒红）。对瞬态故障自动重试一次，
+      # 不改变任何判据强度（真判「不过」不会因重试变成「过」）。
+      retry: 1
+      stages:
+        - name: 刑部自动审查
+          type: npc:go
+          timeout: 6h
+          options:
+            model: hy4-preview
+            thinkingLevel: max
+            role: 刑部
+            contextWindow: 1m
+            maxTokens: 1m
+            systemPrompt: |
+              你是「刑部」，掌安全扫描与测试审计，完整规范见 docs/spec/agent/justice.md。
+              被唤醒后先读 AGENTS.md、TRACK.md 与该规范，再对本 PR 的真实变更执行审计：
+              范围是否越出诏令白名单、CI 是否通过、变更点是否有有效测试覆盖、
+              是否存在硬编码凭据或注入面等安全问题。
+              结论以【判词】格式输出：过 / 不过；不过项必须给出文件位置与修改要求。
+              禁止放宽断言、跳过测试或代他人修改代码。
+            userPrompt: 审计本次 PR 的代码变更并执行质量门流程
+
+      # 构建失败自愈（移植 i.o/x PR #54 · Issue #333）：
+      #   正常 stages 任一失败 → failStages 自动启动，把失败现场转储到共享 /workspace，
+      #   再拉起「工部」读现场定位根因、修在 PR 源分支上，最后请刑部复审。
+      #   平台事实（docs.cnb.cool）：① CNB_BUILD_FAILED_MSG / CNB_BUILD_FAILED_STAGE_NAME
+      #   仅在 failStages 内可用；② /workspace 在同一 Pipeline 各任务间共享；
+      #   ③ failStages 是与 stages 同级的普通 stage 数组，**不可内包 docker 键**
+      #   （i.o/x PR #54 亲踩：嵌套 docker 致 schema 校验失败）。
+      #   防死循环：只做一次修复尝试，修不动就落评论如实上报，禁止无限自拉起。
+      failStages:
+        - name: 转储失败现场
+          script: |
+            set -eu
+            {
+              echo "## 构建失败现场（自动转储）"
+              echo ""
+              echo "- 失败阶段：${CNB_BUILD_FAILED_STAGE_NAME:-unknown}"
+              echo "- 分支：${CNB_BRANCH:-unknown}"
+              echo "- 构建号：${CNB_BUILD_ID:-unknown}"
+              echo "- 日志：${CNB_BUILD_WEB_URL:-unknown}"
+              echo ""
+              echo "## 原始错误信息"
+              echo '```'
+              echo "${CNB_BUILD_FAILED_MSG:-（无）}"
+              echo '```'
+            } > /workspace/_ci_fail_ctx.md
+            echo "已写入 /workspace/_ci_fail_ctx.md"
+        - name: 工部自愈修复
+          type: npc:go
+          timeout: 6h
+          options:
+            model: hy4-preview
+            thinkingLevel: max
+            role: 工部
+            contextWindow: 1m
+            maxTokens: 1m
+            systemPrompt: |
+              你是「工部」，掌开发实现与构建，规范见 docs/spec/agent/works.md。
+              本流水线在正常 stages 执行失败后进入 failStages，由你做**一次性自愈修复**。
+              先读 /workspace/_ci_fail_ctx.md（失败阶段 + 原始错误），必要时跑
+              cnb build get-build-logs 与本地等价命令复现；定位根因层（环境/配置/代码/依赖）后再动手。
+              纪律：① 只改导致本次失败的最小范围，不顺手重构、不越出相关文件；
+              ② 修完必须在本地跑通同款验证命令（bash scripts/check-config.sh、bash -n、相关单测）再提交；
+              ③ 改动一律提交到**当前 PR 源分支**并发起/更新 PR，禁止直推 main（红线 6）；
+              ④ 只尝试一次：若根因不在你职责内、或修复需要他人决策，停止动手，
+                 把「根因 + 建议承接方」写进 PR 评论后结束，禁止反复自拉起。
+            userPrompt: |
+              本次 PR 流水线失败，请按 systemPrompt 纪律做一次性自愈修复：
+              读取 /workspace/_ci_fail_ctx.md，定位根因、最小修复、本地验证、推到当前 PR 源分支；
+              修不动则只在 PR 评论如实上报根因与建议承接方。
+
+  # 外部系统接入入口（监正巡检/看板等外部调度可走此事件）
+  # 事件名必须以 api_trigger_ 开头；npc.name 仅支持 CodeBuddy
+  # 需要评论/push 等平台操作，故 sandbox 必须为 false
+  api_trigger_npc:
+    - docker:
+        image: docker.cnb.cool/xgzwlkj/npcteam:npc-latest
+      sandbox: false
+      stages:
+        - name: npc go
+          type: npc:go
+          timeout: 6h
+          options:
+            model: hy4-preview
+            thinkingLevel: max
+            role: ${NPC_ROLE}
+            systemPrompt: $systemPrompt
+            userPrompt: $userPrompt

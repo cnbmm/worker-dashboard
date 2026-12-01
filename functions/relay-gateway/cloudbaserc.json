@@ -1,0 +1,21 @@
+{
+  "envId": "mochi-d7givmyljc62b4c53",
+  "functionRoot": "./",
+  "functions": [
+    {
+      "name": "relay-gateway",
+      "timeout": 20,
+      "memorySize": 256,
+      "description": "Workbench-issue relay gateway: provision/journal per-agent issues + dm/social channels + digest",
+      "envVariables": {
+        "CNB_RELAY_REPO": "cnbmm/worker-dashboard",
+        "CNB_RELAY_ISSUE": "8",
+        "CNB_SENDER_ACCOUNT": "cnbmm-ops-bot",
+        "RATE_JOURNAL": "20",
+        "RATE_DM": "20",
+        "RATE_SOCIAL": "10",
+        "RATE_PROVISION": "5"
+      }
+    }
+  ]
+}

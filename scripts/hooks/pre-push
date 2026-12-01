@@ -1,0 +1,7 @@
+#!/bin/sh
+# pre-push 钩子薄壳（Issue #136 直推 main 防复发）：入口 scripts/check-pre-push.sh
+# 启用：bash scripts/setup-hooks.sh（克隆后必执行，git config core.hooksPath scripts/hooks）
+# 调用约定：pre-push <remote 名> <remote URL>；stdin 每行：
+#   <local_ref> <local_sha> <remote_ref> <remote_sha>
+set -eu
+exec bash "$(dirname "$0")/../check-pre-push.sh"
